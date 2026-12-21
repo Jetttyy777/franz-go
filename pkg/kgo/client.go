@@ -110,9 +110,7 @@ type Client struct {
 	metawait             metawait
 	metadone             chan struct{}
 
-	workers  atomic.Int64  // running goWorker goroutines, plus 1 until the first Close finishes
-	doneOnce sync.Once     // a Produce after Close takes workers from 0 to 1 and back to 0
-	done     chan struct{} // closed when workers reaches 0
+	workers workerGroup
 
 	metaCache struct {
 		mu     xsync.Mutex
@@ -122,20 +120,85 @@ type Client struct {
 	}
 }
 
-// Runs fn in a goroutine that Wait waits for. Any goroutine that can log or
+// workerGroup counts the client's running goroutines, plus 1 until the first
+// Close finishes. Wait returns once the count reaches 0. A sync.WaitGroup does
+// not work here: a Produce after Close can start a goroutine while Wait returns.
+type workerGroup struct {
+	n    atomic.Int64
+	once sync.Once // a Produce after Close takes n from 0 to 1 and back to 0
+	done chan struct{}
+}
+
+// Go runs fn in a goroutine that Wait waits for. Any goroutine that can log or
 // call a hook, promise, or callback must start here, unless Close or the
 // function that starts the goroutine already waits for that goroutine.
-func (cl *Client) goWorker(fn func()) {
-	cl.workers.Add(1)
+func (g *workerGroup) Go(fn func()) {
+	g.n.Add(1)
 	go func() {
-		defer cl.workerDone()
+		defer g.release()
 		fn()
 	}()
 }
 
-func (cl *Client) workerDone() {
-	if cl.workers.Add(-1) == 0 {
-		cl.doneOnce.Do(func() { close(cl.done) })
+// AfterFunc is context.AfterFunc, and Wait waits for fn until stop stops it or
+// fn returns.
+func (g *workerGroup) AfterFunc(ctx context.Context, fn func()) (stop func() bool) {
+	g.n.Add(1)
+	stopFn := context.AfterFunc(ctx, func() {
+		defer g.release()
+		fn()
+	})
+	return func() bool {
+		if stopFn() {
+			g.release()
+			return true
+		}
+		return false
+	}
+}
+
+// workerTimer is a reusable time.AfterFunc timer that Wait waits for while it
+// is set.
+type workerTimer struct{ t *time.Timer }
+
+// reset sets the timer to call fn after d; fn must be the same every time.
+func (w *workerTimer) reset(g *workerGroup, d time.Duration, fn func()) {
+	if w.t == nil {
+		g.n.Add(1)
+		w.t = time.AfterFunc(d, func() {
+			defer g.release()
+			fn()
+		})
+		return
+	}
+	if !w.t.Reset(d) { // the last setting fired or was stopped, and released its count
+		g.n.Add(1)
+	}
+}
+
+func (w *workerTimer) stop(g *workerGroup) {
+	if w.t != nil && w.t.Stop() {
+		g.release()
+	}
+}
+
+func (g *workerGroup) release() {
+	if g.n.Add(-1) == 0 {
+		g.once.Do(func() { close(g.done) })
+	}
+}
+
+func (g *workerGroup) Wait(ctx context.Context) error {
+	select {
+	case <-g.done:
+		return nil
+	default:
+	}
+	select {
+	case <-g.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -624,7 +687,7 @@ func NewClient(opts ...Opt) (*Client, error) {
 		updateMetadataNowCh:  make(chan string, 1),
 		blockingMetadataFnCh: make(chan func()),
 		metadone:             make(chan struct{}),
-		done:                 make(chan struct{}),
+		workers:              workerGroup{done: make(chan struct{})},
 	}
 
 	// Before we start any goroutines below, we must notify any interested
@@ -651,10 +714,10 @@ func NewClient(opts ...Opt) (*Client, error) {
 	}
 	cl.anySeedIdx = cl.randomSeedIdx(len(seedBrokers))
 	cl.seeds.Store(seedBrokers)
-	cl.workers.Add(1) // the open client; the first Close releases it
-	go cl.updateMetadataLoop()
-	cl.goWorker(cl.reapConnectionsLoop)
-	cl.goWorker(cl.pushMetrics)
+	cl.workers.n.Add(1) // the open client; the first Close releases it
+	cl.workers.Go(cl.updateMetadataLoop)
+	cl.workers.Go(cl.reapConnectionsLoop)
+	cl.workers.Go(cl.pushMetrics)
 
 	return cl, nil
 }
@@ -770,14 +833,14 @@ func (cl *Client) PurgeTopicsFromClient(topics ...string) {
 	cl.blockingMetadataFn(func() { // make reasoning about concurrency easier
 		var wg sync.WaitGroup
 		wg.Add(2)
-		go func() {
+		cl.workers.Go(func() {
 			defer wg.Done()
 			cl.producer.purgeTopics(topics)
-		}()
-		go func() {
+		})
+		cl.workers.Go(func() {
 			defer wg.Done()
 			cl.consumer.purgeTopics(topics)
-		}()
+		})
 		wg.Wait()
 
 		cl.metaCache.mu.Lock()
@@ -1120,7 +1183,7 @@ func (cl *Client) fetchBrokerMetadata(ctx context.Context) error {
 			err  error
 		}{done: make(chan struct{})}
 		cl.fetchingBrokers = wait
-		cl.goWorker(func() {
+		cl.workers.Go(func() {
 			defer func() {
 				cl.fetchingBrokersMu.Lock()
 				defer cl.fetchingBrokersMu.Unlock()
@@ -1437,23 +1500,13 @@ func (cl *Client) Close() {
 // If you call Wait from within a hook, promise, or callback, Wait returns only
 // once ctx ends: the client is not finished until you return.
 func (cl *Client) Wait(ctx context.Context) error {
-	select {
-	case <-cl.done:
-		return nil
-	default:
-	}
-	select {
-	case <-cl.done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return cl.workers.Wait(ctx)
 }
 
 func (cl *Client) close(ctx context.Context) (rerr error) {
 	first := !cl.consumer.kill.Swap(true)
-	cl.workers.Add(1) // Wait also waits for a second Close that is still running
-	defer cl.workerDone()
+	cl.workers.n.Add(1) // Wait also waits for a second Close that is still running
+	defer cl.workers.release()
 	defer func() {
 		if !first {
 			return
@@ -1463,7 +1516,7 @@ func (cl *Client) close(ctx context.Context) (rerr error) {
 				h.OnClientClosed(cl)
 			}
 		})
-		cl.workerDone() // the open client
+		cl.workers.release() // the open client
 	}()
 
 	c := &cl.consumer
@@ -2250,7 +2303,7 @@ func (cl *Client) loadCoordinators(ctx context.Context, typ int8, keys ...string
 	}
 
 	mch := make(chan map[string]brokerOrErr, 1)
-	cl.goWorker(func() { mch <- cl.doLoadCoordinators(ctx, typ, keys...) })
+	cl.workers.Go(func() { mch <- cl.doLoadCoordinators(ctx, typ, keys...) })
 	select {
 	case m := <-mch:
 		return m
@@ -3173,7 +3226,7 @@ func (cl *Client) handleShardedReq(ctx context.Context, req kmsg.Request) ([]Res
 			}
 
 			wg.Add(1)
-			go func() {
+			cl.workers.Go(func() {
 				defer wg.Done()
 			start:
 				tries++
@@ -3300,7 +3353,7 @@ func (cl *Client) handleShardedReq(ctx context.Context, req kmsg.Request) ([]Res
 					}
 				}
 				addShard(shard(br, myIssue.req, resp, err)) // the error was not retryable
-			}()
+			})
 		}
 	}
 

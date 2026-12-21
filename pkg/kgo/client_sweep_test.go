@@ -4,7 +4,9 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -98,6 +100,49 @@ func TestOptValuesTxnIDAndShare(t *testing.T) {
 	}
 	if v, ok := shcl.OptValue(WithPools).([]Pool); !ok || len(v) != 1 {
 		t.Errorf("OptValue(WithPools) = %v (%T), want a one-element []Pool", v, shcl.OptValue(WithPools))
+	}
+}
+
+// Client.Wait waits only for goroutines that start through workerGroup, so a
+// plain go statement, time.AfterFunc, or context.AfterFunc anywhere else would
+// escape it.
+func TestEveryGoroutineStartsThroughWorkerGroup(t *testing.T) {
+	t.Parallel()
+
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range f.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv != nil {
+				if recv, ok := fn.Recv.List[0].Type.(*ast.StarExpr); ok {
+					if id, ok := recv.X.(*ast.Ident); ok && (id.Name == "workerGroup" || id.Name == "workerTimer") {
+						continue // the helpers themselves
+					}
+				}
+			}
+			ast.Inspect(decl, func(n ast.Node) bool {
+				switch n := n.(type) {
+				case *ast.GoStmt:
+					t.Errorf("%s: a go statement outside workerGroup.Go", fset.Position(n.Pos()))
+				case *ast.SelectorExpr:
+					if pkg, ok := n.X.(*ast.Ident); ok && (pkg.Name == "time" || pkg.Name == "context") && n.Sel.Name == "AfterFunc" {
+						t.Errorf("%s: %s.AfterFunc outside workerGroup", fset.Position(n.Pos()), pkg.Name)
+					}
+				}
+				return true
+			})
+		}
 	}
 }
 

@@ -1009,7 +1009,7 @@ func (k *kip951move) maybeBeginMove(cl *Client) {
 	}
 	// We want to do the move independent of whatever is calling us, BUT we
 	// want to ensure it is not concurrent with a metadata request.
-	go cl.blockingMetadataFn(func() { k.doMove(cl) })
+	cl.workers.Go(func() { cl.blockingMetadataFn(func() { k.doMove(cl) }) })
 }
 
 func (k *kip951move) doMove(cl *Client) {

@@ -384,7 +384,7 @@ func (c *consumer) initShare() {
 		cl:  c.cl,
 		cfg: &c.cl.cfg,
 
-		fm: newFetchManager(ctx, cancel, &c.pollActive, c.pollWake, c.cl.cfg.maxConcurrentFetches),
+		fm: newFetchManager(ctx, &c.cl.workers, cancel, &c.pollActive, c.pollWake, c.cl.cfg.maxConcurrentFetches),
 
 		reSeen: make(map[string]bool),
 		tps:    newTopicsPartitions(),
@@ -461,14 +461,14 @@ func (sc *shareConsumer) poll(ctx context.Context, maxPollRecords int) Fetches {
 
 		done := make(chan struct{})
 		quit := false
-		go func() {
+		sc.cl.workers.Go(func() {
 			sc.c.sourcesReadyMu.Lock()
 			defer sc.c.sourcesReadyMu.Unlock()
 			defer close(done)
 			for !quit && len(sc.c.sourcesReadyForDraining) == 0 && len(sc.c.fakeReadyForDraining) == 0 {
 				sc.c.sourcesReadyCond.Wait()
 			}
-		}()
+		})
 
 		exit := func() {
 			sc.c.sourcesReadyMu.Lock()
@@ -566,14 +566,14 @@ func (cl *Client) FlushAcks(ctx context.Context) error {
 	// Wait for all pending acks to drain, or context cancellation.
 	quit := false
 	done := make(chan struct{})
-	go func() {
+	cl.workers.Go(func() {
 		sc.ackMu.Lock()
 		defer sc.ackMu.Unlock()
 		defer close(done)
 		for !quit && sc.pendingAcks.Load() > 0 {
 			sc.ackC.Wait()
 		}
-	}()
+	})
 
 	select {
 	case <-done:
@@ -653,10 +653,10 @@ func (sc *shareConsumer) leave(ctx context.Context) {
 	var wg sync.WaitGroup
 	sc.cl.allSources(func(s *source) {
 		wg.Add(1)
-		go func() {
+		sc.cl.workers.Go(func() {
 			defer wg.Done()
 			s.closeShareSession(ctx)
-		}()
+		})
 	})
 	wg.Wait()
 	sc.c.runDeferredFetchHooks() // for the buffered fetches released above
@@ -987,7 +987,7 @@ func (sc *shareConsumer) maybeStartManage() {
 	}
 	for _, topicPartitions := range sc.tps.load() {
 		if len(topicPartitions.load().partitions) > 0 {
-			go sc.manage()
+			sc.cl.workers.Go(sc.manage)
 			return
 		}
 	}
@@ -1382,7 +1382,7 @@ func (sc *shareConsumer) applyMoves(s *source, k kip951move) {
 	if len(k.shareCursors) == 0 {
 		return
 	}
-	go sc.applyMovesBlocking(k)
+	sc.cl.workers.Go(func() { sc.applyMovesBlocking(k) })
 }
 
 // applyMovesBlocking performs the cursor migration on the metadata loop.
@@ -1410,7 +1410,7 @@ func (sc *shareConsumer) applyMovesBlocking(k kip951move) {
 
 func (s *source) maybeShareConsume() {
 	if s.fetchState.maybeBegin() {
-		go s.loopShareFetch()
+		s.cl.workers.Go(s.loopShareFetch)
 	}
 }
 
@@ -2006,11 +2006,7 @@ func (s *source) shareAck(predrained []cursorAckDrain) {
 	}
 	s.share.ackRequeues++
 	s.share.ackRetryAt = time.Now().Add(backoff)
-	if s.share.ackRetryWake == nil {
-		s.share.ackRetryWake = time.AfterFunc(backoff, s.signalShareAckFlush)
-	} else {
-		s.share.ackRetryWake.Reset(backoff)
-	}
+	s.share.ackRetryWake.reset(&s.cl.workers, backoff, s.signalShareAckFlush)
 }
 
 // releaseUndeliverable releases records that were "acquired" but for which the
@@ -2096,7 +2092,7 @@ func (sc *shareConsumer) enqueueAckErrors(drains []cursorAckDrain, err error, nA
 func (sc *shareConsumer) enqueueCallback(results ShareAckResults, nAcks int64) {
 	entry := shareCallbackEntry{results: results, nAcks: nAcks}
 	if first, _ := sc.callbackRing.push(entry); first {
-		sc.cl.goWorker(func() { sc.drainCallbacks(entry) })
+		sc.cl.workers.Go(func() { sc.drainCallbacks(entry) })
 	}
 }
 
@@ -2768,7 +2764,7 @@ func (s *source) discardShareBuffered() {
 	}
 	c.sourcesReadyMu.Unlock()
 	if len(hooks) > 0 {
-		s.cl.goWorker(func() {
+		s.cl.workers.Go(func() {
 			for _, fn := range hooks {
 				fn()
 			}

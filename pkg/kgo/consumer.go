@@ -378,7 +378,7 @@ func (c *consumer) waitAndAddRebalanceMaybeSignal(signal bool) {
 	for c.pollWaitState&math.MaxUint32 != 0 {
 		if signal && !blockedCalled {
 			if c.cl.cfg.onBlocked != nil {
-				c.cl.goWorker(func() { c.cl.cfg.onBlocked(c.cl.ctx, c.cl) })
+				c.cl.workers.Go(func() { c.cl.cfg.onBlocked(c.cl.ctx, c.cl) })
 			}
 			blockedCalled = true
 		}
@@ -740,7 +740,7 @@ func (cl *Client) PollRecords(ctx context.Context, maxPollRecords int) Fetches {
 
 		done := make(chan struct{})
 		quit := false
-		go func() {
+		cl.workers.Go(func() {
 			c.sourcesReadyMu.Lock()
 			defer c.sourcesReadyMu.Unlock()
 			defer close(done)
@@ -748,7 +748,7 @@ func (cl *Client) PollRecords(ctx context.Context, maxPollRecords int) Fetches {
 			for !quit && len(c.sourcesReadyForDraining) == 0 && len(c.fakeReadyForDraining) == 0 {
 				c.sourcesReadyCond.Wait()
 			}
-		}()
+		})
 
 		exit := func() {
 			c.sourcesReadyMu.Lock()
@@ -1630,10 +1630,10 @@ func (c *consumer) doOnMetadataUpdate() {
 				c.s.maybeStartManage()
 			}
 
-			go c.loadSession().doOnMetadataUpdate()
+			c.cl.workers.Go(c.loadSession().doOnMetadataUpdate)
 		}
 
-		c.cl.goWorker(func() {
+		c.cl.workers.Go(func() {
 			again := true
 			for again {
 				doUpdate()
@@ -1805,14 +1805,14 @@ func (l listOrEpochLoads) isEmpty() bool { return len(l.List) == 0 && len(l.Epoc
 func (l listOrEpochLoads) loadWithSession(cl *Client, s *consumerSession, why string) {
 	if !l.isEmpty() {
 		s.incWorker()
-		cl.goWorker(func() { s.listOrEpoch(l, false, why) })
+		cl.workers.Go(func() { s.listOrEpoch(l, false, why) })
 	}
 }
 
 func (l listOrEpochLoads) loadWithSessionNow(cl *Client, s *consumerSession, why string) bool {
 	if !l.isEmpty() {
 		s.incWorker()
-		cl.goWorker(func() { s.listOrEpoch(l, true, why) })
+		cl.workers.Go(func() { s.listOrEpoch(l, true, why) })
 		return true
 	}
 	return false
@@ -1823,8 +1823,9 @@ func (l listOrEpochLoads) loadWithSessionNow(cl *Client, s *consumerSession, why
 // type is shared by consumerSession (regular consumers) and shareConsumer
 // (share groups).
 type fetchManager struct {
-	ctx    context.Context
-	cancel func()
+	workers *workerGroup
+	ctx     context.Context
+	cancel  func()
 
 	// pollActive + pollWake are the consumer's strict-pull-mode state
 	// (MaxConcurrentFetches == 0). Both are nil otherwise. The atomic
@@ -1841,10 +1842,11 @@ type fetchManager struct {
 	fetchManagerStarted atomic.Bool // atomic, once true, we start the fetch manager
 }
 
-func newFetchManager(ctx context.Context, cancel func(), pollActive *atomic.Bool, pollWake chan struct{}, maxConcurrentFetches int) fetchManager {
+func newFetchManager(ctx context.Context, workers *workerGroup, cancel func(), pollActive *atomic.Bool, pollWake chan struct{}, maxConcurrentFetches int) fetchManager {
 	return fetchManager{
-		ctx:    ctx,
-		cancel: cancel,
+		workers: workers,
+		ctx:     ctx,
+		cancel:  cancel,
 
 		pollActive: pollActive,
 		pollWake:   pollWake,
@@ -1874,7 +1876,7 @@ func newFetchManager(ctx context.Context, cancel func(), pollActive *atomic.Bool
 
 func (fm *fetchManager) desireFetch() chan chan chan bool {
 	if !fm.fetchManagerStarted.Swap(true) {
-		go fm.manageFetchConcurrency()
+		fm.workers.Go(fm.manageFetchConcurrency)
 	}
 	return fm.desireFetchCh
 }
@@ -1995,7 +1997,7 @@ func (c *consumer) newConsumerSession(tps *topicsPartitions) *consumerSession {
 	session := &consumerSession{
 		c:            c,
 		tps:          tps,
-		fetchManager: newFetchManager(ctx, cancel, &c.pollActive, c.pollWake, c.cl.cfg.maxConcurrentFetches),
+		fetchManager: newFetchManager(ctx, &c.cl.workers, cancel, &c.pollActive, c.pollWake, c.cl.cfg.maxConcurrentFetches),
 	}
 	session.workersCond = sync.NewCond(&session.workersMu)
 	return session
@@ -2121,7 +2123,7 @@ func (c *consumer) stopSession() (listOrEpochLoads, *topicsPartitions) {
 	// ordering to preserve; dispatch async.
 	if fns := c.deferredFetchHooks; len(fns) > 0 {
 		c.deferredFetchHooks = nil
-		c.cl.goWorker(func() {
+		c.cl.workers.Go(func() {
 			for _, fn := range fns {
 				fn()
 			}
@@ -2256,11 +2258,11 @@ func (s *consumerSession) listOrEpoch(waiting listOrEpochLoads, immediate bool, 
 		s.c.cl.cfg.logger.Log(LogLevelDebug, "offsets to load broker", "broker", broker.meta.NodeID, "load", brokerLoad)
 		if len(brokerLoad.List) > 0 {
 			issued++
-			go s.c.cl.listOffsetsForBrokerLoad(s.ctx, broker, brokerLoad.List, s.tps, results)
+			s.c.cl.workers.Go(func() { s.c.cl.listOffsetsForBrokerLoad(s.ctx, broker, brokerLoad.List, s.tps, results) })
 		}
 		if len(brokerLoad.Epoch) > 0 {
 			issued++
-			go s.c.cl.loadEpochsForBrokerLoad(s.ctx, broker, brokerLoad.Epoch, s.tps, results)
+			s.c.cl.workers.Go(func() { s.c.cl.loadEpochsForBrokerLoad(s.ctx, broker, brokerLoad.Epoch, s.tps, results) })
 		}
 	}
 
@@ -2268,7 +2270,7 @@ func (s *consumerSession) listOrEpoch(waiting listOrEpochLoads, immediate bool, 
 	defer func() {
 		if !reloads.isEmpty() {
 			s.incWorker()
-			go func() {
+			s.c.cl.workers.Go(func() {
 				// Before we dec our worker, we must add the
 				// reloads back into the session's waiting loads.
 				// Doing so allows a concurrent stopSession to
@@ -2284,7 +2286,7 @@ func (s *consumerSession) listOrEpoch(waiting listOrEpochLoads, immediate bool, 
 				case <-s.ctx.Done():
 					return
 				}
-			}()
+			})
 		}
 	}()
 
