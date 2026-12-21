@@ -978,7 +978,7 @@ func (s *source) maybeConsume() {
 		return
 	}
 	if s.fetchState.maybeBegin() {
-		go s.loopFetch()
+		s.cl.goWorker(s.loopFetch)
 	}
 }
 
@@ -1350,7 +1350,7 @@ func (s *source) fetch(consumerSession *consumerSession, doneFetch chan<- bool) 
 		// loadWithSessionNow triggers a metadata update IF there are
 		// offsets to reload. If there are no offsets to reload, we
 		// trigger one here.
-		if !reloadOffsets.loadWithSessionNow(consumerSession, why) {
+		if !reloadOffsets.loadWithSessionNow(s.cl, consumerSession, why) {
 			if updateWhy.isOnly(kerr.UnknownTopicOrPartition) || updateWhy.isOnly(kerr.UnknownTopicID) {
 				s.cl.triggerUpdateMetadata(false, why)
 			} else {

@@ -607,7 +607,7 @@ func (g *groupConsumer) manage() {
 	g.cfg.logger.Log(LogLevelInfo, "beginning to manage the group lifecycle", "group", g.cfg.group)
 	if !g.cfg.autocommitDisable && g.cfg.autocommitInterval > 0 {
 		g.cfg.logger.Log(LogLevelInfo, "beginning autocommit loop", "group", g.cfg.group)
-		go g.loopCommit()
+		g.cl.goWorker(g.loopCommit)
 	}
 
 	var consecutiveErrors int
@@ -3796,7 +3796,7 @@ func (g *groupConsumer) commit(
 	if len(uncommitted) == 0 { // only empty if called thru autocommit / default revoke
 		// We have to do this concurrently because the expectation is
 		// that commit itself does not block.
-		go onDone(g.cl, kmsg.NewPtrOffsetCommitRequest(), kmsg.NewPtrOffsetCommitResponse(), nil)
+		g.cl.goWorker(func() { onDone(g.cl, kmsg.NewPtrOffsetCommitRequest(), kmsg.NewPtrOffsetCommitResponse(), nil) })
 		return
 	}
 
@@ -3850,7 +3850,7 @@ func (g *groupConsumer) commit(
 		req.Topics = append(req.Topics, reqTopic)
 	}
 
-	go func() {
+	g.cl.goWorker(func() {
 		defer close(commitDone) // allow future commits to continue when we are done
 		defer commitCancel()
 		if priorDone != nil { // wait for any prior request to finish
@@ -4133,7 +4133,7 @@ func (g *groupConsumer) commit(
 
 		g.updateCommitted(req, resp, tc.numSets)
 		onDone(g.cl, req, resp, nil)
-	}()
+	})
 }
 
 // commitHasFatalMemberError returns the first per-partition error that

@@ -2096,7 +2096,7 @@ func (sc *shareConsumer) enqueueAckErrors(drains []cursorAckDrain, err error, nA
 func (sc *shareConsumer) enqueueCallback(results ShareAckResults, nAcks int64) {
 	entry := shareCallbackEntry{results: results, nAcks: nAcks}
 	if first, _ := sc.callbackRing.push(entry); first {
-		go sc.drainCallbacks(entry)
+		sc.cl.goWorker(func() { sc.drainCallbacks(entry) })
 	}
 }
 
@@ -2768,11 +2768,11 @@ func (s *source) discardShareBuffered() {
 	}
 	c.sourcesReadyMu.Unlock()
 	if len(hooks) > 0 {
-		go func() {
+		s.cl.goWorker(func() {
 			for _, fn := range hooks {
 				fn()
 			}
-		}()
+		})
 	}
 }
 

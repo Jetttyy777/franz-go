@@ -251,7 +251,7 @@ func (s *sink) maybeDrain() {
 		return
 	}
 	if s.drainState.maybeBegin() {
-		go s.drain()
+		s.cl.goWorker(s.drain)
 	}
 }
 
@@ -629,7 +629,7 @@ func (s *sink) doSequenced(
 	}
 
 	if first, _ := s.seqResps.push(wait); first {
-		go s.handleSeqResps(wait)
+		s.cl.goWorker(func() { s.handleSeqResps(wait) })
 	}
 }
 
@@ -1292,7 +1292,7 @@ func (s *sink) handleReqRespBatch(
 			// sink's response processing. The callback is an
 			// informational notification with no ordering contract
 			// (same dispatch style as HookProduceBatchWritten).
-			go s.cl.cfg.onDataLoss(topic, rp.Partition)
+			s.cl.goWorker(func() { s.cl.cfg.onDataLoss(topic, rp.Partition) })
 		}
 
 		// For OOOSN, and UnknownProducerID
@@ -2332,7 +2332,7 @@ func (p produceMetrics) hook(cfg *cfg, br *broker) {
 	if len(hooks) == 0 {
 		return
 	}
-	go func() {
+	br.cl.goWorker(func() {
 		for _, h := range hooks {
 			for topic, partitions := range p {
 				for partition, metrics := range partitions {
@@ -2340,7 +2340,7 @@ func (p produceMetrics) hook(cfg *cfg, br *broker) {
 				}
 			}
 		}
-	}()
+	})
 }
 
 func (p *produceRequest) idempotent() bool { return p.producerID >= 0 }

@@ -529,10 +529,10 @@ func (f *FirstErrPromise) promise(_ *Record, err error) {
 		f.err = err
 		if f.cl != nil {
 			f.wg.Add(1)
-			go func() {
+			f.cl.goWorker(func() {
 				defer f.wg.Done()
 				f.cl.AbortBufferedRecords(context.Background())
-			}()
+			})
 		}
 	}
 }
@@ -812,7 +812,7 @@ type batchPromise struct {
 // holder waits on the worker.
 func (p *producer) promiseBatch(b batchPromise) {
 	if first, _ := p.batchPromises.pushForce(b); first {
-		go p.finishPromises(b)
+		p.cl.goWorker(func() { p.finishPromises(b) })
 	}
 }
 
@@ -836,7 +836,7 @@ func (p *producer) promiseRecord(pr promisedRec, err error) {
 func (p *producer) promiseRecordBeforeBuf(pr promisedRec, err error) {
 	b := batchPromise{recs: []promisedRec{pr}, beforeBuf: true, err: err}
 	if first, _ := p.batchPromises.push(b); first {
-		go p.finishPromises(b)
+		p.cl.goWorker(func() { p.finishPromises(b) })
 	}
 }
 
@@ -1062,10 +1062,10 @@ func (cl *Client) ProducerID(ctx context.Context) (int64, int16, error) {
 		done = make(chan struct{})
 	)
 
-	go func() {
+	cl.goWorker(func() {
 		defer close(done)
 		id, epoch, err = cl.producerID(ctx2fn(ctx))
-	}()
+	})
 
 	select {
 	case <-ctx.Done():
@@ -1397,7 +1397,8 @@ func (cl *Client) addUnknownTopicRecord(pr promisedRec) {
 	}
 	unknown.buffered = append(unknown.buffered, pr)
 	if len(unknown.buffered) == 1 {
-		go cl.waitUnknownTopic(pr.ctx, pr.Context, pr.Topic, unknown)
+		rctx, topic := pr.Context, pr.Topic // read now: the caller can reuse the record once its promise is called
+		cl.goWorker(func() { cl.waitUnknownTopic(pr.ctx, rctx, topic, unknown) })
 	}
 }
 

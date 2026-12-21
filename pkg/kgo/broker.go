@@ -456,7 +456,7 @@ func (b *broker) push(pr promisedReq) {
 	if dead {
 		pr.promise(nil, errChosenBrokerDead)
 	} else if first {
-		go b.handleReqs(pr)
+		b.cl.goWorker(func() { b.handleReqs(pr) })
 	}
 }
 
@@ -515,7 +515,7 @@ func (w *respWaiter) wait() (kmsg.Response, error) {
 	return w.resp, w.err
 }
 
-// growStack grows a goroutine's stack while it has one frame. Our request
+// growStack grows a goroutine's stack while it has few frames. Our request
 // and response workers exit when idle, so each new one starts with the
 // minimum stack and would otherwise grow it midway through serializing or
 // compressing, copying every frame above it. CockroachDB's growstack package
@@ -884,7 +884,7 @@ func (b *broker) loadConnection(ctx context.Context, req kmsg.Request) (*brokerC
 		expired := cxn.hasDiscard && !cxn.expiry.IsZero() && time.Now().After(cxn.expiry)
 		if cxn.isIdleTimeout(b.cl.cfg.connIdleTimeout) || expired {
 			// die() in a goroutine to avoid blocking
-			go cxn.die()
+			b.cl.goWorker(cxn.die)
 			reuse = false
 		}
 	}
@@ -1278,7 +1278,7 @@ func (cxn *brokerCxn) init(isProduceCxn bool, tries int) error {
 
 	if isProduceCxn && cxn.cl.cfg.acks.val == 0 {
 		cxn.hasDiscard = true
-		go cxn.discard() // see docs on discard for why we do this
+		cxn.cl.goWorker(cxn.discard) // see docs on discard for why we do this
 	}
 	return nil
 }
@@ -2068,7 +2068,7 @@ func (cxn *brokerCxn) abandonOnCancel(pr promisedReq) (context.Context, func(kms
 func (cxn *brokerCxn) waitResp(pr promisedResp) {
 	first, dead := cxn.resps.push(pr)
 	if first {
-		go cxn.handleResps(pr)
+		cxn.cl.goWorker(func() { cxn.handleResps(pr) })
 	} else if dead {
 		pr.promise(nil, errChosenBrokerDead)
 		cxn.hookWriteE2E(pr.resp.Key(), pr.bytesWritten, pr.writeWait, pr.timeToWrite, errChosenBrokerDead)

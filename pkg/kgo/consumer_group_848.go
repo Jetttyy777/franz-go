@@ -95,7 +95,7 @@ func (g *groupConsumer) manage848() {
 		g.cooperative.Store(true) // next gen is always cooperative
 		if !g.cfg.autocommitDisable && g.cfg.autocommitInterval > 0 {
 			g.cfg.logger.Log(LogLevelInfo, "beginning autocommit loop", "group", g.cfg.group)
-			go g.loopCommit()
+			g.cl.goWorker(g.loopCommit)
 		}
 	}
 

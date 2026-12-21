@@ -1553,7 +1553,7 @@ func (g *groupConsumer) commitTxn(ctx context.Context, tx890p2 bool, req *kmsg.T
 	commitDone := make(chan struct{})
 	g.commitDone = commitDone
 
-	go func() {
+	g.cl.goWorker(func() {
 		defer close(commitDone) // allow future commits to continue when we are done
 		if priorDone != nil {   // wait for any prior request to finish
 			// Same as commit(): we must NOT cancel the prior commit.
@@ -1621,7 +1621,7 @@ func (g *groupConsumer) commitTxn(ctx context.Context, tx890p2 bool, req *kmsg.T
 		g.cl.metrics.observeTime(&g.cl.metrics.cCommitLatency, time.Since(start).Milliseconds())
 
 		onDone(req, resp, nil)
-	}()
+	})
 }
 
 func (g *groupConsumer) prepareTxnOffsetCommit(ctx context.Context, uncommitted map[string]map[int32]EpochOffset) (*kmsg.TxnOffsetCommitRequest, error) {
