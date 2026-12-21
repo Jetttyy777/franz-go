@@ -1823,9 +1823,9 @@ func (l listOrEpochLoads) loadWithSessionNow(cl *Client, s *consumerSession, why
 // type is shared by consumerSession (regular consumers) and shareConsumer
 // (share groups).
 type fetchManager struct {
-	workers *workerGroup
-	ctx     context.Context
-	cancel  func()
+	cl     *Client
+	ctx    context.Context
+	cancel func()
 
 	// pollActive + pollWake are the consumer's strict-pull-mode state
 	// (MaxConcurrentFetches == 0). Both are nil otherwise. The atomic
@@ -1842,11 +1842,11 @@ type fetchManager struct {
 	fetchManagerStarted atomic.Bool // atomic, once true, we start the fetch manager
 }
 
-func newFetchManager(ctx context.Context, workers *workerGroup, cancel func(), pollActive *atomic.Bool, pollWake chan struct{}, maxConcurrentFetches int) fetchManager {
+func newFetchManager(ctx context.Context, cl *Client, cancel func(), pollActive *atomic.Bool, pollWake chan struct{}, maxConcurrentFetches int) fetchManager {
 	return fetchManager{
-		workers: workers,
-		ctx:     ctx,
-		cancel:  cancel,
+		cl:     cl,
+		ctx:    ctx,
+		cancel: cancel,
 
 		pollActive: pollActive,
 		pollWake:   pollWake,
@@ -1876,7 +1876,7 @@ func newFetchManager(ctx context.Context, workers *workerGroup, cancel func(), p
 
 func (fm *fetchManager) desireFetch() chan chan chan bool {
 	if !fm.fetchManagerStarted.Swap(true) {
-		fm.workers.Go(fm.manageFetchConcurrency)
+		fm.cl.workers.Go(fm.manageFetchConcurrency)
 	}
 	return fm.desireFetchCh
 }
@@ -1997,7 +1997,7 @@ func (c *consumer) newConsumerSession(tps *topicsPartitions) *consumerSession {
 	session := &consumerSession{
 		c:            c,
 		tps:          tps,
-		fetchManager: newFetchManager(ctx, &c.cl.workers, cancel, &c.pollActive, c.pollWake, c.cl.cfg.maxConcurrentFetches),
+		fetchManager: newFetchManager(ctx, c.cl, cancel, &c.pollActive, c.pollWake, c.cl.cfg.maxConcurrentFetches),
 	}
 	session.workersCond = sync.NewCond(&session.workersMu)
 	return session

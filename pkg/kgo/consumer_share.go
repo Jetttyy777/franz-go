@@ -384,7 +384,7 @@ func (c *consumer) initShare() {
 		cl:  c.cl,
 		cfg: &c.cl.cfg,
 
-		fm: newFetchManager(ctx, &c.cl.workers, cancel, &c.pollActive, c.pollWake, c.cl.cfg.maxConcurrentFetches),
+		fm: newFetchManager(ctx, c.cl, cancel, &c.pollActive, c.pollWake, c.cl.cfg.maxConcurrentFetches),
 
 		reSeen: make(map[string]bool),
 		tps:    newTopicsPartitions(),
@@ -619,6 +619,9 @@ func (sc *shareConsumer) leave(ctx context.Context) {
 		sc.cond.Wait()
 	}
 	sc.mu.Unlock()
+	sc.cl.allSources(func(s *source) {
+		s.share.ackRetryWake.stop(&sc.cl.workers) // only the loops use it, and they exited
+	})
 
 	// A user PollRecords could still be in flight: even after
 	// fm.cancel, the non-deterministic select may wake on the

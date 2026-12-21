@@ -568,7 +568,7 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 			}
 		}
 		if len(purgeTopics) > 0 {
-			// We have to `go` because Purge issues a blocking
+			// We purge in a goroutine because Purge issues a blocking
 			// metadata fn; this will wait for our current
 			// execution to finish then purge.
 			cl.cfg.logger.Log(LogLevelInfo, "regex consumer purging topics that were previously consumed because they are missing in a metadata response, we are assuming they are deleted", "topics", purgeTopics)

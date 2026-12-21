@@ -120,18 +120,19 @@ type Client struct {
 	}
 }
 
-// workerGroup counts the client's running goroutines, plus 1 until the first
-// Close finishes. Wait returns once the count reaches 0. A sync.WaitGroup does
-// not work here: a Produce after Close can start a goroutine while Wait returns.
+// workerGroup counts the client's running goroutines, set timers, and
+// context.AfterFunc callbacks that have not run, plus 1 until the first Close
+// finishes and 1 for each Close that is running. Wait returns once the count
+// reaches 0. Every goroutine, timer, and AfterFunc in this package starts
+// through workerGroup or workerTimer. A sync.WaitGroup does not work here: a
+// Produce after Close can start a goroutine while Wait returns.
 type workerGroup struct {
 	n    atomic.Int64
 	once sync.Once // a Produce after Close takes n from 0 to 1 and back to 0
 	done chan struct{}
 }
 
-// Go runs fn in a goroutine that Wait waits for. Any goroutine that can log or
-// call a hook, promise, or callback must start here, unless Close or the
-// function that starts the goroutine already waits for that goroutine.
+// Go runs fn in a goroutine that Wait waits for.
 func (g *workerGroup) Go(fn func()) {
 	g.n.Add(1)
 	go func() {
@@ -161,18 +162,18 @@ func (g *workerGroup) AfterFunc(ctx context.Context, fn func()) (stop func() boo
 // is set.
 type workerTimer struct{ t *time.Timer }
 
-// reset sets the timer to call fn after d; fn must be the same every time.
+// reset sets the timer to call fn after d; g and fn must be the same every time.
 func (w *workerTimer) reset(g *workerGroup, d time.Duration, fn func()) {
+	g.n.Add(1)
 	if w.t == nil {
-		g.n.Add(1)
 		w.t = time.AfterFunc(d, func() {
 			defer g.release()
 			fn()
 		})
 		return
 	}
-	if !w.t.Reset(d) { // the last setting fired or was stopped, and released its count
-		g.n.Add(1)
+	if w.t.Reset(d) { // the timer was still set, and that setting already counts
+		g.release()
 	}
 }
 
@@ -1601,6 +1602,9 @@ func (cl *Client) close(ctx context.Context) (rerr error) {
 	for _, sns := range cl.sinksAndSources {
 		sns.sink.maybeDrain()     // awaken anything in backoff
 		sns.source.maybeConsume() // same
+		sns.source.retryMu.Lock()
+		sns.source.retryWake.stop(&cl.workers) // Wait would otherwise wait for it to fire
+		sns.source.retryMu.Unlock()
 	}
 
 	cl.failBufferedRecords(ErrClientClosed)
